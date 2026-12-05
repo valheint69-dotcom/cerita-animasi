@@ -107,3 +107,7 @@ cerita-animasi/
 ## License
 
 [MIT](LICENSE) © Cerita Animasi Contributors
+
+## Contributing
+
+Issues and pull requests are welcome. Please open an issue first for major changes.
