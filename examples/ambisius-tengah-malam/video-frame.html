@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+  @font-face { font-family:"Baloo 2"; src:url("fonts/baloo2.ttf") format("truetype"); font-weight:400 800; }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:1080px; height:1920px; overflow:hidden; background:#0b1e3a; }
+  body { font-family:"Baloo 2","Arial Black",Arial,sans-serif; }
+  #gl { position:absolute; left:0; top:0; width:1080px; height:1920px; }
+  #caption { position:absolute; left:50px; right:50px; bottom:540px; text-align:center;
+    font-size:62px; font-weight:800; color:#fff; line-height:1.18;
+    text-shadow:-4px 0 0 #111,4px 0 0 #111,0 -4px 0 #111,0 4px 0 #111,-4px -4px 0 #111,4px -4px 0 #111,-4px 4px 0 #111,4px 4px 0 #111,0 10px 22px rgba(0,0,0,.45); }
+  #caption .act { color:#ffd83d; }
+  .chip { position:absolute; font-weight:800; color:#fff; text-align:center; border:5px solid #111; border-radius:999px;
+    padding:10px 26px; box-shadow:0 8px 0 rgba(0,0,0,.28); white-space:nowrap; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "./three.module.js" } }
+</script>
+</head><body>
+<canvas id="gl" width="1080" height="1920"></canvas>
+<div id="overlay"></div>
+<div id="caption"></div>
+<script src="rig-ambisius.js"></script>
+<script type="module">
+import * as THREE from 'three';
+const W = 1080, H = 1920;
+const TIMELINE = __TIMELINE_JSON__;
+const MODE_OF = {1:'night',2:'night',3:'night',4:'night',5:'night',6:'morning',7:'day',8:'day',9:'night',10:'night'};
+let MODE = 'night';
+const canvas = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
+renderer.setSize(720, 1280, false); renderer.setPixelRatio(1);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.shadowMap.autoUpdate = false; renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(56, W/H, 0.1, 140);
+function skyTex(stops){
+  const c = document.createElement('canvas'); c.width = 4; c.height = 512;
+  const g = c.getContext('2d'); const grad = g.createLinearGradient(0,0,0,512);
+  for (const [o,col] of stops) grad.addColorStop(o, col);
+  g.fillStyle = grad; g.fillRect(0,0,4,512);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const BG_TEX = {
+  night: skyTex([[0,'#0b1e3a'],[0.6,'#16305c'],[1,'#274b7a']]),
+  morning: skyTex([[0,'#f7c873'],[0.6,'#f2a65a'],[1,'#e8834f']]),
+  day: skyTex([[0,'#7ec8f7'],[0.6,'#aee1ff'],[1,'#dff4ff']]),
+};
+function makeLights(hemiSky, hemiGround, hemiI, dirColor, dirI, lamp){
+  const g = new THREE.Group();
+  const hemi = new THREE.HemisphereLight(hemiSky, hemiGround, hemiI); g.add(hemi);
+  const dl = new THREE.DirectionalLight(dirColor, dirI); dl.position.set(6,8,-2); dl.castShadow = true;
+  dl.shadow.mapSize.set(1024,1024); dl.shadow.camera.left=-12; dl.shadow.camera.right=12;
+  dl.shadow.camera.top=12; dl.shadow.camera.bottom=-12; g.add(dl);
+  if (lamp) { const lp = new THREE.PointLight(0xffc46b, 16, 13); lp.position.set(2.1,1.55,-2.2); g.add(lp); }
+  g.userData.hemi = hemi;
+  scene.add(g);
+  return g;
+}
+const lightGroups = {
+  night: makeLights(0x9db8e8, 0x3a3a5a, 0.42, 0x9db8e8, 0.5, true),
+  morning: makeLights(0xfff2d9, 0x9a7a5f, 1.05, 0xffe8c0, 1.1, false),
+  day: makeLights(0xffffff, 0xb0c4de, 1.25, 0xfff6d8, 1.35, false),
+};
+let shadeMat = null, paneMat = null, moonGroup = null, morningSun = null, dayGroup = null;
+let _lastMode = null;
+function setMode(mode, sunriseProg){
+  const changed = mode !== _lastMode;
+  _lastMode = mode;
+  MODE = mode;
+  scene.background = BG_TEX[mode];
+  for (const k in lightGroups) lightGroups[k].visible = (k === mode);
+  if (mode === 'morning') {
+    lightGroups.morning.userData.hemi.intensity = 0.75 + 0.45 * (sunriseProg || 0);
+    if (morningSun) morningSun.position.y = 1.95 + 0.55 * (sunriseProg || 0);
+  }
+  if (paneMat) paneMat.color.set(mode==='night' ? 0x1d3a66 : mode==='morning' ? 0xffcf87 : 0x9fdcff);
+  if (moonGroup) moonGroup.visible = mode === 'night';
+  if (morningSun) morningSun.visible = mode === 'morning';
+  if (dayGroup) dayGroup.visible = mode === 'day';
+  if (shadeMat) shadeMat.emissiveIntensity = mode==='night' ? 1.5 : mode==='morning' ? 0.15 : 0.05;
+  if (changed) renderer.shadowMap.needsUpdate = true;
+}
+const M = (color, rough=0.9) => new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: 0 });
+function bx(parent,w,h,d,color,x,y,z,ry=0){
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), M(color));
+  m.position.set(x,y,z); m.rotation.y=ry; m.castShadow=true; m.receiveShadow=true; parent.add(m); return m;
+}
+function cyl(parent,rt,rb,h,color,x,y,z,seg=14,mat=null){
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(rt,rb,h,seg), mat || M(color));
+  m.position.set(x,y,z); m.castShadow=true; m.receiveShadow=true; parent.add(m); return m;
+}
+function tileFloor(parent,w,d,color,line,x,z){
+  const c = document.createElement('canvas'); c.width=c.height=256;
+  const g = c.getContext('2d'); g.fillStyle=color; g.fillRect(0,0,256,256);
+  g.strokeStyle=line; g.lineWidth=5; g.strokeRect(0,0,256,256);
+  g.beginPath(); g.moveTo(128,0); g.lineTo(128,256); g.moveTo(0,128); g.lineTo(256,128); g.stroke();
+  const tex = new THREE.CanvasTexture(c); tex.wrapS=tex.wrapT=THREE.RepeatWrapping; tex.repeat.set(w/2,d/2);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w,d), new THREE.MeshStandardMaterial({ map:tex, roughness:0.85 }));
+  m.rotation.x=-Math.PI/2; m.position.set(x,0,z); m.receiveShadow=true; parent.add(m); return m;
+}
+function cable(parent, pts, color=0xf3f4f6){
+  const curve = new THREE.CatmullRomCurve3(pts.map(p=>new THREE.Vector3(...p)));
+  const m = new THREE.Mesh(new THREE.TubeGeometry(curve,24,0.022,6), M(color,0.6));
+  m.castShadow=true; parent.add(m); return m;
+}
+function outlet(parent,x,y,z){
+  bx(parent,0.34,0.34,0.06,0xffffff,x,y,z);
+  bx(parent,0.1,0.14,0.05,0xd1d5db,x-0.07,y,z+0.04);
+  bx(parent,0.1,0.14,0.05,0xd1d5db,x+0.07,y,z+0.04);
+}
+
+// ---------- bedroom (same set as approved scenes; window/lamp vary by MODE) ----------
+const bedroom = new THREE.Group(); scene.add(bedroom);
+{
+  tileFloor(bedroom, 16, 12, '#8a6a4f', '#6f5340', 0, -1);
+  bx(bedroom,16,5.4,0.25,0xaebfd6, 0,2.7,-4.6);
+  paneMat = new THREE.MeshStandardMaterial({ color:0x1d3a66, roughness:0.9 });
+  const pane = new THREE.Mesh(new THREE.BoxGeometry(2.4,2.6,0.1), paneMat);
+  pane.position.set(2.8,3.0,-4.42); pane.castShadow=true; pane.receiveShadow=true; bedroom.add(pane);
+  bx(bedroom,2.6,0.14,0.14,0xffffff, 2.8,4.34,-4.4); bx(bedroom,2.6,0.14,0.14,0xffffff, 2.8,1.66,-4.4);
+  bx(bedroom,0.12,2.6,0.14,0xffffff, 2.8,3.0,-4.4);
+  moonGroup = new THREE.Group(); bedroom.add(moonGroup);
+  {
+    const moon = new THREE.Mesh(new THREE.CircleGeometry(0.34,24), new THREE.MeshBasicMaterial({ color:0xfde68a }));
+    moon.position.set(2.35,3.65,-4.36); moonGroup.add(moon);
+    const moonCut = new THREE.Mesh(new THREE.CircleGeometry(0.3,24), new THREE.MeshBasicMaterial({ color:0x1d3a66 }));
+    moonCut.position.set(2.48,3.74,-4.35); moonGroup.add(moonCut);
+    for (const [sx,sy] of [[2.1,3.9],[2.5,3.3],[3.5,2.7],[2.2,2.5],[3.0,4.1],[3.65,3.4]]){
+      const st = new THREE.Mesh(new THREE.CircleGeometry(0.045,8), new THREE.MeshBasicMaterial({ color:0xffffff }));
+      st.position.set(sx,sy,-4.36); moonGroup.add(st);
+    }
+  }
+  morningSun = new THREE.Mesh(new THREE.CircleGeometry(0.4,24), new THREE.MeshBasicMaterial({ color:0xfff3b0 }));
+  morningSun.position.set(2.5,2.2,-4.36); bedroom.add(morningSun);
+  dayGroup = new THREE.Group(); bedroom.add(dayGroup);
+  {
+    const sun = new THREE.Mesh(new THREE.CircleGeometry(0.34,24), new THREE.MeshBasicMaterial({ color:0xfff3b0 }));
+    sun.position.set(2.25,3.55,-4.36); dayGroup.add(sun);
+    for (const [cx,cy,s] of [[2.3,3.2,1],[3.0,2.4,0.8]]){
+      for (const [ox,oy,r] of [[0,0,0.16],[-0.16,-0.03,0.12],[0.16,-0.03,0.12]]){
+        const cl = new THREE.Mesh(new THREE.CircleGeometry(r*s,16), new THREE.MeshBasicMaterial({ color:0xffffff }));
+        cl.position.set(cx+ox*s, cy+oy*s, -4.36); dayGroup.add(cl);
+      }
+    }
+  }
+  // poster (left wall)
+  const pc = document.createElement('canvas'); pc.width=256; pc.height=320;
+  const pg = pc.getContext('2d');
+  pg.fillStyle='#fff7e6'; pg.fillRect(0,0,256,320);
+  pg.fillStyle='#f97316'; pg.beginPath(); pg.arc(128,120,52,0,7); pg.fill();
+  pg.fillStyle='#ffd83d'; pg.beginPath(); pg.arc(128,120,36,0,7); pg.fill();
+  pg.fillStyle='#1e3a5f'; pg.font='800 34px Arial'; pg.textAlign='center';
+  pg.fillText('BESOK',128,232); pg.fillText('BERUBAH!',128,272);
+  const ptex = new THREE.CanvasTexture(pc); ptex.colorSpace = THREE.SRGBColorSpace;
+  bx(bedroom,1.15,1.45,0.07,0x7c4a2d, -2.35,3.35,-4.45);
+  const poster = new THREE.Mesh(new THREE.PlaneGeometry(1.0,1.3), new THREE.MeshStandardMaterial({ map:ptex, roughness:0.9 }));
+  poster.position.set(-2.35,3.35,-4.4); bedroom.add(poster);
+  // calendar (middle wall)
+  const cc = document.createElement('canvas'); cc.width=200; cc.height=240;
+  const cg = cc.getContext('2d');
+  cg.fillStyle='#ffffff'; cg.fillRect(0,0,200,240);
+  cg.fillStyle='#dc2626'; cg.fillRect(0,0,200,44);
+  cg.fillStyle='#fff'; cg.font='800 24px Arial'; cg.textAlign='center'; cg.fillText('DESEMBER',100,31);
+  cg.fillStyle='#374151';
+  for (let r=0;r<5;r++) for (let col=0;col<7;col++){ cg.beginPath(); cg.arc(24+col*26, 72+r*30, 5, 0, 7); cg.fill(); }
+  cg.strokeStyle='#dc2626'; cg.lineWidth=4; cg.beginPath(); cg.arc(24+4*26, 72+2*30, 12, 0, 7); cg.stroke();
+  const ctex = new THREE.CanvasTexture(cc); ctex.colorSpace = THREE.SRGBColorSpace;
+  const cal = new THREE.Mesh(new THREE.PlaneGeometry(0.85,1.0), new THREE.MeshStandardMaterial({ map:ctex, roughness:0.9 }));
+  cal.position.set(-1.05,3.5,-4.44); bedroom.add(cal);
+  // bed frame + headboard + mattress
+  bx(bedroom,3.6,0.45,2.3,0x7c4a2d, -0.6,0.3,-1.6);
+  bx(bedroom,3.6,1.1,0.18,0x7c4a2d, -0.6,0.95,-2.72);
+  bx(bedroom,3.4,0.32,2.1,0xf3ead9, -0.6,0.68,-1.6);
+  bx(bedroom,3.4,0.08,2.1,0xd9e6f7, -0.6,0.86,-1.6);
+  // rug in front of bed
+  const rug = new THREE.Mesh(new THREE.PlaneGeometry(4.6,1.7), M(0x51648f,1));
+  rug.rotation.x=-Math.PI/2; rug.position.set(-0.2,0.015,0.15); rug.receiveShadow=true; bedroom.add(rug);
+  // slippers on floor
+  for (const [sx,rz] of [[-0.85,0.15],[-0.55,-0.1]]){
+    bx(bedroom,0.22,0.07,0.5,0xf472b6, sx,0.04,1.55, rz);
+    bx(bedroom,0.22,0.1,0.18,0xec4899, sx,0.07,1.38, rz);
+  }
+  // nightstand + lamp + water glass + books + alarm clock
+  bx(bedroom,0.95,0.78,0.72,0x8a5a2b, 2.1,0.39,-2.5);
+  bx(bedroom,0.7,0.06,0.5,0x6b4423, 2.1,0.55,-2.13);
+  cyl(bedroom,0.06,0.09,0.5,0x374151, 1.85,1.03,-2.6);
+  shadeMat = new THREE.MeshStandardMaterial({ color:0xffd9a0, emissive:0xffb84d, emissiveIntensity: 1.5 });
+  const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.17,0.25,0.36,14), shadeMat);
+  shade.position.set(1.85,1.36,-2.6); bedroom.add(shade);
+  const glassMat = new THREE.MeshStandardMaterial({ color:0xbae6fd, roughness:0.2, transparent:true, opacity:0.75 });
+  cyl(bedroom,0.075,0.065,0.2,0xbae6fd, 1.98,0.88,-2.22, 12, glassMat);
+  bx(bedroom,0.34,0.06,0.26,0x2a9d8f, 2.38,0.81,-2.32, 0.2);
+  bx(bedroom,0.3,0.05,0.23,0xf4a261, 2.38,0.865,-2.32, -0.1);
+  const clockBody = cyl(bedroom,0.11,0.11,0.05,0xdc2626, 1.78,0.89,-2.28, 20);
+  clockBody.rotation.x = Math.PI/2 - 0.35;
+  const clockFace = new THREE.Mesh(new THREE.CircleGeometry(0.09,20), new THREE.MeshBasicMaterial({ color:0xffffff }));
+  clockFace.position.set(1.78,0.905,-2.245); clockFace.rotation.x = -0.35; bedroom.add(clockFace);
+  // wardrobe left
+  bx(bedroom,1.8,3.2,0.7,0x9a6a42, -4.3,1.6,-4.0);
+  bx(bedroom,0.06,1.0,0.06,0x5f3d1a, -4.35,1.6,-3.62); bx(bedroom,0.06,1.0,0.06,0x5f3d1a, -4.2,1.6,-3.62);
+  // outlet + charger cable toward bed head
+  outlet(bedroom, 1.35, 0.55, -4.44);
+  cable(bedroom, [[1.35,0.55,-4.4],[1.5,0.12,-3.4],[1.48,0.12,-2.2],[1.15,0.6,-1.5]]);
+}
+
+camera.position.set(0.3, 2.3, 5.4);
+camera.lookAt(0.0, 1.0, -1.8);
+
+// ---------- overlay helpers ----------
+const overlay = document.getElementById('overlay');
+function proj(x,y,z){
+  const v = new THREE.Vector3(x,y,z).project(camera);
+  return { x:(v.x*0.5+0.5)*W, y:(-v.y*0.5+0.5)*H };
+}
+function unitAt(x,y,z){
+  return proj(x+1,y,z).x - proj(x,y,z).x;
+}
+function creamPillowSVG() {
+  return `<svg viewBox="0 0 280 120" width="100%" height="100%">
+    <ellipse cx="140" cy="108" rx="128" ry="9" fill="rgba(0,0,0,.16)"/>
+    <rect x="8" y="6" width="264" height="100" rx="40" fill="#fdf6e3" stroke="#d8c9a3" stroke-width="6"/>
+    <rect x="26" y="22" width="228" height="68" rx="30" fill="none" stroke="#eadfc2" stroke-width="5"/>
+  </svg>`;
+}
+function addPillow(){
+  const pilL = proj(-2.3, 0.9, -2.15);
+  const pilR = proj(-1.15, 0.9, -2.15);
+  const pilW = pilR.x - pilL.x;
+  const pilH = pilW * (120/280);
+  const pilEl = document.createElement('div');
+  pilEl.style.cssText = `position:absolute; left:${pilL.x}px; top:${pilL.y - pilH*0.92}px; width:${pilW}px; height:${pilH}px;`;
+  pilEl.innerHTML = creamPillowSVG();
+  overlay.appendChild(pilEl);
+}
+// Seated cross-legged on bed (approved v6 framing). gx shifts seat sideways.
+function addSeated(expr, gx=0, opts={}){
+  const unit = unitAt(0.0, 0.9, -1.0);
+  const ground = proj(gx, 0.9, -0.72);
+  const cw = unit * 2.12 * (opts.scale || 1);
+  const ch = cw * (600/560);
+  const charEl = document.createElement('div');
+  const bob = opts.bob || 0;
+  charEl.style.cssText = `position:absolute; left:${ground.x - cw/2}px; top:${ground.y - ch*0.905}px; width:${cw}px; height:${ch}px; transform:translateY(${bob}px);`;
+  charEl.innerHTML = bimoSeatedBedSVG({ ...(expr ? {expr} : {}), blink: !!opts.blink });
+  overlay.appendChild(charEl);
+  return { el: charEl, left: ground.x - cw/2, top: ground.y - ch*0.905, w: cw, h: ch };
+}
+function addChip(text, bg, x=560){
+  const chip = document.createElement('div');
+  chip.className = 'chip';
+  chip.textContent = text;
+  chip.style.cssText = `left:${x}px; top:240px; background:${bg}; font-size:56px; transform:translate(-50%,-50%);`;
+  overlay.appendChild(chip);
+}
+function addBubble(scale=1, trailScale=1){
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'position:absolute; left:0; top:0; width:1080px; height:1920px;';
+  for (const [tx,ty,td] of [[628,472,24],[646,444,36],[664,414,50]]) {
+    const t = document.createElement('div');
+    const d = td * trailScale;
+    t.style.cssText = `position:absolute; left:${tx-d/2}px; top:${ty-d/2}px; width:${d}px; height:${d}px; border-radius:50%; background:#fff; border:5px solid #1a1a1a;`;
+    wrap.appendChild(t);
+  }
+  const bubbleEl = document.createElement('div');
+  bubbleEl.style.cssText = `position:absolute; left:565px; top:100px; width:440px; height:405px; transform:scale(${scale}); transform-origin:90px 390px;`;
+  bubbleEl.innerHTML = thoughtBubbleSVG();
+  wrap.appendChild(bubbleEl);
+  overlay.appendChild(wrap);
+  return wrap;
+}
+function addRing(shakeX=0, pulse=1){
+  const ringEl = document.createElement('div');
+  ringEl.style.cssText = `position:absolute; left:${828 + shakeX}px; top:860px; width:170px; height:150px; transform:scale(${pulse});`;
+  ringEl.innerHTML = `<svg viewBox="0 0 170 150" width="100%" height="100%">
+    <path d="M30 60 q-22 15 0 32 M22 48 q-30 26 0 56" stroke="#dc2626" stroke-width="8" fill="none" stroke-linecap="round"/>
+    <path d="M140 60 q22 15 0 32 M148 48 q30 26 0 56" stroke="#dc2626" stroke-width="8" fill="none" stroke-linecap="round"/>
+    <text x="85" y="42" text-anchor="middle" font-family="'Baloo 2',sans-serif" font-size="40" font-weight="800" fill="#dc2626" stroke="#ffffff" stroke-width="6" paint-order="stroke">KRING!</text>
+  </svg>`;
+  overlay.appendChild(ringEl);
+  return ringEl;
+}
+function setCaption(html){ document.getElementById('caption').innerHTML = html; }
+function addDiv(css, html){
+  const d = document.createElement('div');
+  d.style.cssText = css;
+  d.innerHTML = html;
+  overlay.appendChild(d);
+  return d;
+}
+// Floating badge with icon + red X (cancelled plans, sb08)
+function badgeSVG(kind){
+  const icon = kind === 'dumbbell'
+    ? `<g transform="translate(100 100) rotate(-18)">
+        <rect x="-30" y="-6" width="60" height="12" rx="6" fill="#374151" stroke="#1a1a1a" stroke-width="4"/>
+        <rect x="-48" y="-26" width="15" height="52" rx="6" fill="#1e9be0" stroke="#1a1a1a" stroke-width="4"/>
+        <rect x="-34" y="-19" width="12" height="38" rx="5" fill="#1783bd" stroke="#1a1a1a" stroke-width="4"/>
+        <rect x="33" y="-26" width="15" height="52" rx="6" fill="#1e9be0" stroke="#1a1a1a" stroke-width="4"/>
+        <rect x="22" y="-19" width="12" height="38" rx="5" fill="#1783bd" stroke="#1a1a1a" stroke-width="4"/>
+      </g>`
+    : `<g transform="translate(100 100) rotate(-8)">
+        <rect x="-44" y="-32" width="88" height="64" rx="8" fill="#2a9d8f" stroke="#1a1a1a" stroke-width="5"/>
+        <rect x="-36" y="-24" width="72" height="48" rx="5" fill="#ffffff"/>
+        <path d="M-36 -24 L-36 24" stroke="#2a9d8f" stroke-width="5"/>
+        <path d="M-24 -12 h44 M-24 0 h44 M-24 12 h30" stroke="#9db8c8" stroke-width="5" stroke-linecap="round"/>
+      </g>`;
+  return `<svg viewBox="0 0 200 200" width="100%" height="100%">
+    <circle cx="100" cy="100" r="92" fill="#ffffff" stroke="#1a1a1a" stroke-width="7"/>
+    <g transform="translate(100 100) scale(1.35) translate(-100 -100)">${icon}</g>
+    <path d="M58 58 L142 142 M142 58 L58 142" stroke="#ffffff" stroke-width="20" stroke-linecap="round"/>
+    <path d="M58 58 L142 142 M142 58 L58 142" stroke="#dc2626" stroke-width="12" stroke-linecap="round"/>
+  </svg>`;
+}
+
+// ---------- video timeline system ----------
+const CAM = {
+  1:  { p0:[0.3,2.3,5.6],  l0:[0.0,1.0,-1.8],  p1:[0.3,2.25,5.0], l1:[0.0,1.05,-1.8] },   // wide room + slow push
+  2:  { p0:[0.1,1.95,3.9], l0:[0.0,1.15,-1.6], p1:[0.1,1.9,3.5],  l1:[0.0,1.18,-1.6] },   // medium close
+  3:  { p0:[-0.5,2.15,4.8],l0:[0.25,1.25,-1.8],p1:[-0.4,2.1,4.4], l1:[0.25,1.28,-1.8] },  // medium wide, bubble right
+  4:  { p0:[-0.1,2.05,4.5],l0:[0.25,1.0,-1.7], p1:[-0.05,2.0,4.1], l1:[0.25,1.02,-1.7] },  // over-shoulder to phone
+  5:  { p0:[2.5,1.85,3.6], l0:[0.7,0.9,-1.9],  p1:[2.35,1.8,3.3], l1:[0.75,0.92,-1.9] },  // side three-quarter
+  6:  { p0:[0.2,1.75,3.3], l0:[0.0,1.1,-1.5],  p1:[0.2,1.72,3.0], l1:[0.0,1.12,-1.5] },   // close-up sleeping
+  7:  { p0:[0.15,1.95,4.3],l0:[-0.1,1.1,-1.6], p1:[0.1,1.8,3.1],  l1:[-0.1,1.15,-1.6] },  // push-in at shock
+  8:  { p0:[0.3,2.05,4.4], l0:[0.0,1.05,-1.7], p1:[0.3,2.0,4.1],  l1:[0.0,1.08,-1.7] },   // medium
+  9:  { p0:[-0.3,2.4,5.8], l0:[0.1,1.1,-1.8],  p1:[-0.25,2.35,5.2],l1:[0.1,1.15,-1.8] },  // wide night again
+  10: { p0:[0.1,1.85,4.0], l0:[0.1,1.0,-1.4],  p1:[0.1,1.8,3.7],  l1:[0.1,1.03,-1.4] },   // medium close pointing
+};
+const lerp = (a,b,k) => a + (b-a)*k;
+const clamp01 = (x) => Math.max(0, Math.min(1, x));
+const smooth = (x) => { x = clamp01(x); return x*x*(3-2*x); };
+const easeOutBack = (x) => { x = clamp01(x); const c = 1.70158; return 1 + (c+1)*Math.pow(x-1,3) + c*Math.pow(x-1,2); };
+
+function wordStart(sc, needle, fromIdx=0){
+  for (let i = fromIdx; i < sc.words.length; i++)
+    if (sc.words[i].w.toLowerCase().replace(/[^a-z0-9]/g,'') === needle) return sc.words[i].s - sc.start;
+  return 0;
+}
+// caption phrases: split on sentence end, long gaps, or 6 words
+function phrasesOf(sc){
+  const ph = []; let cur = [];
+  for (let i = 0; i < sc.words.length; i++){
+    cur.push(i);
+    const w = sc.words[i];
+    const gap = i+1 < sc.words.length ? sc.words[i+1].s - w.e : 0;
+    if (/[.!?]$/.test(w.w) || cur.length >= 6 || gap > 0.55) { ph.push(cur); cur = []; }
+  }
+  if (cur.length) ph.push(cur);
+  return ph;
+}
+const PHRASES = {};
+for (const sc of TIMELINE.scenes) PHRASES[sc.n] = phrasesOf(sc);
+
+function captionAt(sc, t){
+  const ph = PHRASES[sc.n];
+  let cur = ph[ph.length-1];
+  for (const p of ph){
+    if (t < sc.words[p[p.length-1]].e + 0.15) { cur = p; break; }
+  }
+  let active = -1;
+  for (const i of cur) if (t >= sc.words[i].s) active = i;
+  const html = cur.map(i => i === active
+    ? `<span class="act">${sc.words[i].w}</span>` : sc.words[i].w).join(' ');
+  if (html !== LAST_CAPTION) { setCaption(html); LAST_CAPTION = html; }
+}
+
+// Cached overlay: build DOM once per scene, update transforms per frame.
+let OV = null, OV_SCENE = -1, OV_BLINK = null, LAST_CAPTION = '';
+function buildSceneOverlay(sc){
+  overlay.innerHTML = '';
+  OV = {};
+  const n = sc.n;
+  const seated = (expr, gx, scale) => {
+    const r = addSeated(expr, gx, { scale: scale || 1 });
+    OV.char = r.el;
+    OV.svgNormal = bimoSeatedBedSVG(expr ? {expr} : {});
+    OV.svgBlink = bimoSeatedBedSVG({ ...(expr ? {expr} : {}), blink: true });
+    OV_BLINK = false;
+  };
+  if (n === 1) {
+    addPillow(); seated(null, 0);
+    addChip('🕛 00:00', '#1e3a5f', 560);
+  } else if (n === 2) {
+    addPillow(); seated('smug', 0);
+    addChip('🕛 00:00', '#1e3a5f', 560);
+  } else if (n === 3 || n === 9) {
+    addPillow(); seated('dream', 0);
+    OV.bubble = addBubble(0, 0);
+    addChip('🕛 00:00', '#1e3a5f', 435);
+  } else if (n === 4) {
+    addPillow(); seated(null, -0.72);
+    const row = (tt, label) => `<div class="srow" style="display:flex; align-items:center; gap:12px; font-size:31px; font-weight:800; color:#1f2937; padding:8px 0; opacity:0;">
+      <span style="color:#1e9be0; min-width:100px;">${tt}</span><span style="flex:1;">${label}</span><span style="color:#22a06b; font-size:34px;">✓</span></div>`;
+    const alarmChip = (tt) => `<div class="achip" style="background:#fee2e2; border:3px solid #dc2626; border-radius:14px; padding:5px 9px; font-size:22px; font-weight:800; color:#991b1b; transform:scale(0);">${tt}</div>`;
+    OV.panel = addDiv('position:absolute; left:612px; top:392px; width:408px; background:#1f2937; border:6px solid #0b0f14; border-radius:42px; padding:14px; box-shadow:0 18px 40px rgba(0,0,0,.45); transform:scale(0); transform-origin:50% 100%;',
+      `<div style="background:#ffffff; border-radius:30px; padding:26px 26px 20px;">
+        <div style="font-size:36px; font-weight:800; color:#1e3a5f; text-align:center; margin-bottom:8px;">JADWAL BESOK</div>
+        ${row('05.00','Bangun')}${row('05.15','Olahraga')}${row('06.00','Mandi')}${row('06.30','Baca buku')}${row('07.00','Produktif!')}
+        <div style="border-top:4px dashed #cbd5e1; margin:16px 0 12px;"></div>
+        <div class="ahead" style="font-size:30px; font-weight:800; color:#dc2626; text-align:center; opacity:0;">ALARM ×5</div>
+        <div style="display:flex; justify-content:space-between; margin-top:10px;">${alarmChip('05:00')}${alarmChip('05:05')}${alarmChip('05:10')}${alarmChip('05:15')}${alarmChip('05:20')}</div>
+      </div>`);
+    OV.rows = [...OV.panel.querySelectorAll('.srow')];
+    OV.achips = [...OV.panel.querySelectorAll('.achip')];
+    OV.ahead = OV.panel.querySelector('.ahead');
+    addChip('🕛 00:00', '#1e3a5f', 560);
+  } else if (n === 5) {
+    addPillow();
+    const g = proj(1.08, 0, -1.35);
+    const unit = unitAt(1.08, 0, -1.35);
+    const h = unit * 2.25, w = h * (320/480);
+    const left = g.x - w/2, top = g.y - h*0.9625;
+    OV.char = addChibi(overlay, left, top, h, { pose:'hips', expr:'angry' });
+    OV.svgNormal = chibiSVG({ pose:'hips', expr:'angry' });
+    OV.svgBlink = chibiSVG({ pose:'hips', expr:'blink' });
+    OV_BLINK = false;
+    const nsTop = proj(2.1, 0.84, -2.5);
+    addDiv(`position:absolute; left:${nsTop.x-43}px; top:${nsTop.y-122}px; width:86px; height:124px;`,
+      `<svg viewBox="-40 -62 80 124" width="100%" height="100%">${phoneProp(0, 0, -6, 'off')}</svg>`);
+    OV.spark = addDiv(`position:absolute; left:${nsTop.x+38}px; top:${nsTop.y-150}px; width:44px; height:44px;`,
+      `<svg viewBox="0 0 44 44" width="100%" height="100%"><path d="M22 2 L26 18 L42 22 L26 26 L22 42 L18 26 L2 22 L18 18Z" fill="#ffd83d" stroke="#d9a41f" stroke-width="3" stroke-linejoin="round"/></svg>`);
+    addChip('🕛 00:00', '#1e3a5f', 560);
+  } else if (n === 6) {
+    addPillow(); seated('sleep', 0);
+    OV.zzz = [];
+    for (let i = 0; i < 3; i++)
+      OV.zzz.push(addDiv('position:absolute; left:720px; top:470px; font-size:40px; font-weight:800; color:#7dd3fc; text-shadow:0 2px 0 #1e3a5f;', 'Z'));
+    OV.ring = addRing(0, 1);
+    addChip('🕔 05:00', '#b45309', 540);
+  } else if (n === 7) {
+    addPillow(); seated('shocked', -0.55);
+    OV.phoneCard = addDiv('position:absolute; left:688px; top:500px; width:304px; transform:rotate(6deg) scale(0); background:#1f2937; border:6px solid #0b0f14; border-radius:38px; padding:12px; box-shadow:0 18px 40px rgba(0,0,0,.4);',
+      `<div style="background:#fff7e6; border-radius:26px; padding:28px 10px 24px; text-align:center;">
+        <div style="font-size:27px; font-weight:800; color:#b45309;">☀ SIANG</div>
+        <div style="font-size:96px; font-weight:800; color:#111827; line-height:1.05;">11:00</div>
+        <div style="font-size:25px; font-weight:800; color:#dc2626;">alarm 05:00 lewat!</div>
+      </div>`);
+    addChip('🕚 11:00', '#dc2626', 560);
+  } else if (n === 8) {
+    addPillow(); seated('sad', 0);
+    OV.badge1 = addDiv('position:absolute; left:120px; top:520px; width:210px; height:210px; transform:scale(0);', badgeSVG('dumbbell'));
+    OV.badge2 = addDiv('position:absolute; left:750px; top:520px; width:210px; height:210px; transform:scale(0);', badgeSVG('book'));
+  } else if (n === 10) {
+    addPillow();
+    const g = proj(0.1, 0, -1.2);
+    const unit = unitAt(0.1, 0, -1.2);
+    const h = unit * 2.2, w = h * (320/480);
+    const left = g.x - w/2, top = g.y - h*0.9625;
+    OV.char = addChibi(overlay, left, top, h, { pose:'point', expr:'laughing' });
+    OV.svgNormal = null; OV.svgBlink = null; OV_BLINK = null;
+    OV.wk = addDiv(`position:absolute; left:${left + w*0.84}px; top:${top + h*0.01}px; font-size:56px; font-weight:800; color:#ffd83d;
+      text-shadow:-3px 0 0 #111,3px 0 0 #111,0 -3px 0 #111,0 3px 0 #111,-3px -3px 0 #111,3px -3px 0 #111,-3px 3px 0 #111,3px 3px 0 #111;`, 'WKWKWK!');
+  }
+}
+
+function updateOverlay(sc, t, lt){
+  const n = sc.n;
+  const blink = ((t + n * 0.73) % 3.4) < 0.13;
+  if (OV.char && OV.svgNormal && blink !== OV_BLINK) {
+    OV.char.innerHTML = blink ? OV.svgBlink : OV.svgNormal;
+    OV_BLINK = blink;
+  }
+  const bobSeated = Math.sin(t * Math.PI * 2 / 1.7) * 4;
+  if (n === 1 || n === 2 || n === 3 || n === 4 || n === 9) {
+    OV.char.style.transform = `translateY(${bobSeated}px)`;
+  }
+  if (n === 3 || n === 9) {
+    const popAt = n === 3 ? wordStart(sc, 'ceo') : wordStart(sc, 'motivasi');
+    const k = clamp01((lt - popAt) / 0.45);
+    const bubbleEl = OV.bubble.children[3];
+    bubbleEl.style.transform = `scale(${easeOutBack(k)})`;
+    // bubble icons pop in one by one synced to narration words (scene 3);
+    // scene 9: all icons appear together with the bubble
+    const itemWords = { alarm:'bangun', dumbbell:'olahraga', shower:'mandi', book:'baca', checklist:'produktif' };
+    bubbleEl.querySelectorAll('[data-item]').forEach(el => {
+      el.style.transformBox = 'fill-box';
+      el.style.transformOrigin = 'center';
+      const at = n === 3 ? wordStart(sc, itemWords[el.dataset.item] || '') : popAt;
+      el.style.transform = `scale(${easeOutBack(clamp01((lt - at) / 0.35))})`;
+    });
+    const tk = clamp01((lt - popAt + 0.15) / 0.3);
+    for (let i = 0; i < 3; i++) {
+      const el = OV.bubble.children[i];
+      const [tx, ty, td] = [[628,472,24],[646,444,36],[664,414,50]][i];
+      const d = td * tk;
+      el.style.left = `${tx - d/2}px`; el.style.top = `${ty - d/2}px`;
+      el.style.width = `${d}px`; el.style.height = `${d}px`;
+    }
+  } else if (n === 4) {
+    OV.panel.style.transform = `scale(${easeOutBack(clamp01(lt / 0.4))})`;
+    OV.rows.forEach((r, i) => { r.style.opacity = clamp01((lt - 0.5 - i*0.4) / 0.3); });
+    const ak = clamp01((lt - wordStart(sc, 'lima')) / 0.35);
+    OV.ahead.style.opacity = ak;
+    OV.achips.forEach(c => { c.style.transform = `scale(${easeOutBack(ak)})`; });
+  } else if (n === 5) {
+    OV.char.style.transform = `translateY(${Math.sin(t * Math.PI * 2 / 1.9) * 3}px)`;
+    OV.spark.style.transform = `scale(${0.8 + 0.25 * Math.sin(t * 5)})`;
+  } else if (n === 6) {
+    OV.char.style.transform = `translateY(${Math.sin(t * Math.PI * 2 / 3.2) * 3}px)`;
+    OV.zzz.forEach((el, i) => {
+      const ph = ((t * 0.45 + i / 3) % 1);
+      const zo = ph < 0.15 ? ph/0.15 : 1 - Math.max(0, (ph - 0.7) / 0.3);
+      el.style.transform = `translate(${ph * 40}px, ${-ph * 150}px) scale(${0.85 + ph * 0.65})`;
+      el.style.opacity = zo;
+    });
+    OV.ring.style.left = `${828 + Math.sin(t * 42) * 4}px`;
+    OV.ring.style.transform = `scale(${1 + 0.06 * Math.sin(t * 21)})`;
+  } else if (n === 7) {
+    const shockAt = wordStart(sc, 'busseet');
+    const dt = lt - shockAt;
+    const pop = dt > 0 ? 1 + 0.1 * Math.exp(-dt * 3.5) * Math.cos(dt * 10) : 1;
+    OV.char.style.transform = `translateY(${bobSeated}px) scale(${pop})`;
+    OV.char.style.transformOrigin = '50% 100%';
+    OV.phoneCard.style.transform = `rotate(6deg) scale(${easeOutBack(clamp01((lt - shockAt) / 0.35))})`;
+  } else if (n === 8) {
+    OV.char.style.transform = `translateY(${Math.sin(t * Math.PI * 2 / 2.6) * 2}px)`;
+    OV.badge1.style.transform = `scale(${easeOutBack(clamp01((lt - wordStart(sc, 'olahraga')) / 0.35))})`;
+    OV.badge2.style.transform = `scale(${easeOutBack(clamp01((lt - wordStart(sc, 'baca')) / 0.35))})`;
+  } else if (n === 10) {
+    const laughBob = -Math.abs(Math.sin(t * 5.2)) * 9;
+    OV.char.style.transform = `translateY(${laughBob}px)`;
+    OV.wk.style.transform = `translateY(${laughBob}px) rotate(-8deg) scale(${1 + 0.05*Math.sin(t*5.2)})`;
+  }
+}
+
+window.__setTime = function(t){
+  t = Math.max(0, Math.min(t, TIMELINE.total - 0.001));
+  let sc = TIMELINE.scenes[TIMELINE.scenes.length - 1];
+  for (const s of TIMELINE.scenes) if (t >= s.start && t < s.end) { sc = s; break; }
+  const lt = t - sc.start;
+  const dur = sc.end - sc.start;
+  const prog = lt / dur;
+  setMode(MODE_OF[sc.n], sc.n === 6 ? clamp01(prog * 1.15) : 0);
+  const cam = CAM[sc.n];
+  let k = smooth(prog);
+  if (sc.n === 7) {
+    const shockAt = wordStart(sc, 'busseet');
+    k = lt < shockAt ? 0.25 * smooth(lt / Math.max(shockAt, 0.01)) : 0.25 + 0.75 * smooth((lt - shockAt) / 0.7);
+  }
+  camera.position.set(lerp(cam.p0[0], cam.p1[0], k), lerp(cam.p0[1], cam.p1[1], k), lerp(cam.p0[2], cam.p1[2], k));
+  camera.lookAt(lerp(cam.l0[0], cam.l1[0], k), lerp(cam.l0[1], cam.l1[1], k), lerp(cam.l0[2], cam.l1[2], k));
+  renderer.render(scene, camera);
+  if (sc.n !== OV_SCENE) { buildSceneOverlay(sc); OV_SCENE = sc.n; }
+  updateOverlay(sc, t, lt);
+  captionAt(sc, t);
+};
+
+window.__ready = true;
+</script>
+</body></html>

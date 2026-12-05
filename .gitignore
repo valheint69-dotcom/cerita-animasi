@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Secrets
+.env
+.env.*
+
+# Render artifacts
+frames/
+verify/
+segs/
+*.mp4
+*.mp3
+*.wav
+*.log
+
+# Generated scene runners / timelines
+anim_run.html
+timeline.json
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
